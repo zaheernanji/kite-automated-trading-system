@@ -35,7 +35,14 @@ class TimeBreakoutStrategy:
         self.trigger_close: Optional[float] = None
         self.trigger_candle_time: Optional[datetime] = None
 
+        # executed indicates an entry was signalled/taken
         self.executed = False
+
+        # position monitoring + stop loss (added)
+        self.position_active = False
+        self.entry_price: Optional[float] = None
+        self.stop_loss: Optional[float] = None
+        self.SL_POINTS = 50  # stop loss in index points
 
         self.stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -134,13 +141,19 @@ class TimeBreakoutStrategy:
                             if self.trigger_side == "long":
                                 # If the next candle's high crosses trigger_close => take trade
                                 if latest.get("high", 0) > self.trigger_close:
+                                    # mark trade taken and set SL
+                                    self.executed = True
+                                    self.position_active = True
+                                    self.entry_price = float(self.trigger_close)
+                                    self.stop_loss = self.entry_price - self.SL_POINTS
                                     logger.info(
-                                        "TAKE TRADE LONG: trigger_close=%.2f crossed by next candle high=%.2f at %s",
+                                        "TAKE TRADE LONG: entry=%.2f trigger_close=%.2f crossed by next candle high=%.2f at %s | SL=%.2f",
+                                        self.entry_price,
                                         self.trigger_close,
                                         latest.get("high"),
                                         latest_time.isoformat(),
+                                        self.stop_loss,
                                     )
-                                    self.executed = True
                                 else:
                                     # no cross — keep waiting until either cross or some timeout (not implemented)
                                     logger.debug(
@@ -150,18 +163,70 @@ class TimeBreakoutStrategy:
                                     )
                             elif self.trigger_side == "short":
                                 if latest.get("low", 0) < self.trigger_close:
+                                    self.executed = True
+                                    self.position_active = True
+                                    self.entry_price = float(self.trigger_close)
+                                    self.stop_loss = self.entry_price + self.SL_POINTS
                                     logger.info(
-                                        "TAKE TRADE SHORT: trigger_close=%.2f crossed by next candle low=%.2f at %s",
+                                        "TAKE TRADE SHORT: entry=%.2f trigger_close=%.2f crossed by next candle low=%.2f at %s | SL=%.2f",
+                                        self.entry_price,
                                         self.trigger_close,
                                         latest.get("low"),
                                         latest_time.isoformat(),
+                                        self.stop_loss,
                                     )
-                                    self.executed = True
                                 else:
                                     logger.debug(
                                         "SHORT trigger waiting: next candle low=%.2f did not cross trigger_close=%.2f",
                                         latest.get("low"),
                                         self.trigger_close,
                                     )
+
+                # If a position is active, monitor for stop loss (50 points) on each incoming candle
+                if self.position_active:
+                    # use latest candle (already assigned above if executed path was used), else reassign
+                    latest_for_monitor = candles[-1]
+                    t = latest_for_monitor["date"]
+                    if self.trigger_side == "long":
+                        # SL hit if candle low <= stop_loss
+                        if latest_for_monitor.get("low", 0) <= (self.stop_loss or -float("inf")):
+                            logger.info(
+                                "STOP LOSS HIT LONG: entry=%.2f SL=%.2f candle_low=%.2f at %s — closing position",
+                                self.entry_price,
+                                self.stop_loss,
+                                latest_for_monitor.get("low"),
+                                t.isoformat(),
+                            )
+                            # reset position state
+                            self.position_active = False
+                            # allow new triggers after SL
+                            self._reset_after_trade()
+                    elif self.trigger_side == "short":
+                        # SL hit if candle high >= stop_loss
+                        if latest_for_monitor.get("high", 0) >= (self.stop_loss or float("inf")):
+                            logger.info(
+                                "STOP LOSS HIT SHORT: entry=%.2f SL=%.2f candle_high=%.2f at %s — closing position",
+                                self.entry_price,
+                                self.stop_loss,
+                                latest_for_monitor.get("high"),
+                                t.isoformat(),
+                            )
+                            self.position_active = False
+                            self._reset_after_trade()
         except Exception:
             logger.exception("Error in TimeBreakoutStrategy _on_candles")
+
+    def _reset_after_trade(self):
+        """
+        Reset trigger/levels/executed so system can look for the next setup after a trade completes (SL hit).
+        Minimal reset to allow reuse without full restart.
+        """
+        # Keep levels_set True (levels from 2nd/3rd 15-min remain for the day),
+        # but clear trigger and executed so further triggers can be detected.
+        self.trigger_set = False
+        self.trigger_side = None
+        self.trigger_close = None
+        self.trigger_candle_time = None
+        self.executed = False
+        self.entry_price = None
+        self.stop_loss = None
