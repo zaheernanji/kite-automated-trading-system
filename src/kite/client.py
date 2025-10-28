@@ -3,12 +3,18 @@ from zoneinfo import ZoneInfo
 import time
 import threading
 import logging
-from typing import Optional, Callable, List, Dict
+from typing import Optional, Callable, List, Dict, TYPE_CHECKING
+
+# For type checkers import the real type; at runtime we load via importlib to avoid hard import errors.
+if TYPE_CHECKING:
+    from kiteconnect import KiteConnect  # type: ignore
 
 try:
-    from kiteconnect import KiteConnect
+    import importlib
+    _kc = importlib.import_module("kiteconnect")
+    KiteConnect = getattr(_kc, "KiteConnect", None)
 except Exception:  # pragma: no cover
-    KiteConnect = None
+    KiteConnect = None  # type: ignore
 
 logger = logging.getLogger(__name__)
 logger.addHandler(logging.NullHandler())
@@ -55,34 +61,74 @@ class KiteClient:
 
     def get_instrument_token(self, symbol: str) -> Optional[int]:
         """
-        Try to find instrument_token for given symbol (e.g. "NIFTY 50" or "NIFTY").
-        Caches lookup results in-memory.
+        Try to find an instrument token for the provided symbol.
+        Symbol search is case-insensitive and tries to match common index naming (e.g. 'NIFTY 50' / 'NIFTY').
+        Caches results for reuse.
         """
-        if symbol is None:
-            return None
         key = symbol.strip().upper()
         if key in self._instruments_cache:
             return self._instruments_cache[key]
 
         instruments = self.get_instruments()
-        # prefer exact tradingsymbol match
+        # prefer exact trading symbol match
         for inst in instruments:
             if inst.get("tradingsymbol", "").upper() == key:
-                token = int(inst["instrument_token"])
-                self._instruments_cache[key] = token
-                return token
+                self._instruments_cache[key] = int(inst["instrument_token"])
+                return self._instruments_cache[key]
 
-        # fallback: find an instrument containing NIFTY and is NSE index
-        for inst in instruments:
-            ts = inst.get("tradingsymbol", "").upper()
-            exchange = inst.get("exchange", "").upper()
-            if "NIFTY" in key:
-                if "NIFTY" in ts and exchange in ("NSE", ""):
-                    token = int(inst["instrument_token"])
+        # If user asked for nearest NIFTY future token (special keyword), find FUT contracts
+        if "NIFTY_FUTURE" in key or "NIFTY FUT" in key or key.startswith("NIFTY"):
+            # collect candidate futures whose tradingsymbol contains NIFTY
+            futs = []
+            from datetime import date
+            today = date.today()
+            for inst in instruments:
+                ts = inst.get("tradingsymbol", "").upper()
+                itype = inst.get("instrument_type", "") or inst.get("instrument_type", "")
+                exchange = inst.get("exchange", "").upper()
+                itype_u = (itype or "").upper()
+                if "NIFTY" in ts and ("FUT" in itype_u or "FUTURE" in itype_u):
+                    expiry = inst.get("expiry") or inst.get("expiry_date") or ""
+                    # try parse expiry if present (YYYY-MM-DD)
+                    exp_date = None
+                    try:
+                        if expiry:
+                            from datetime import date as _date
+                            exp_date = _date.fromisoformat(expiry)
+                    except Exception:
+                        exp_date = None
+                    futs.append((inst, exp_date))
+
+            # choose nearest expiry >= today, else choose earliest available
+            if futs:
+                valid = [ (i, e) for (i, e) in futs if e is not None and e >= today ]
+                pick = None
+                if valid:
+                    pick = min(valid, key=lambda ie: ie[1])[0]
+                else:
+                    # fall back to futures with any expiry (choose earliest non-none)
+                    none_expiry = [ (i, e) for (i, e) in futs if e is None ]
+                    if none_expiry:
+                        pick = none_expiry[0][0]
+                    else:
+                        pick = min(futs, key=lambda ie: ie[1] or today)[0]
+
+                if pick:
+                    token = int(pick["instrument_token"])
                     self._instruments_cache[key] = token
                     return token
 
-        logger.warning("Instrument token for %s not found", symbol)
+        # fallback: look for instruments that contain 'NIFTY' and are in NSE and are index
+        for inst in instruments:
+            ts = inst.get("tradingsymbol", "").upper()
+            exchange = inst.get("exchange", "").upper()
+            instrument_type = inst.get("instrument_type", "").upper()
+            if "NIFTY" in key:
+                if "NIFTY" in ts and exchange in ("NSE", "") and ("INDEX" in instrument_type or "IND" in instrument_type or inst.get("segment","").upper().startswith("NSE")):
+                    self._instruments_cache[key] = int(inst["instrument_token"])
+                    return self._instruments_cache[key]
+
+        logger.warning("Instrument token for %s not found in instruments dump", symbol)
         return None
 
     def place_order(self, order_details):
@@ -112,6 +158,7 @@ class KiteClient:
         """
         self.authenticate()
         token = self.get_instrument_token(symbol)
+        print(f"Fetched instrument token for {symbol}: {token}")
         if token is None:
             raise ValueError(f"Instrument token for symbol '{symbol}' not found")
 

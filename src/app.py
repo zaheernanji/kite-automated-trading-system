@@ -20,14 +20,14 @@ def main():
 
     # Initialize order manager and risk manager (kept for future use)
     order_manager = OrderManager(kite_client)
-    risk_manager = RiskManager()
+    #risk_manager = RiskManager()
 
     # Initialize the new time-breakout strategy (uses NIFTY 50 by default)
-    time_breakout = TimeBreakoutStrategy(kite_client, symbol="NIFTY 50")
+    time_breakout = TimeBreakoutStrategy(kite_client, symbol="NIFTY FUT")
 
     # Start the market data streamer (if required by other components)
-    streamer = Streamer(kite_client)
-    streamer.start()
+    #streamer = Streamer(kite_client)
+    #streamer.start()
 
     # Start the strategy (runs background minutely fetch)
     time_breakout.start()
